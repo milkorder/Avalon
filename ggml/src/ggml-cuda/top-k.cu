@@ -629,7 +629,7 @@ static bool top_k_radix_fused_cuda(int * histograms, size_t hist_count, const fl
 // An ordered selection without a barrier per 1024 inputs: each warp takes a contiguous segment of the n inputs; a first
 // pass counts each warp's selected of two kinds (a, b), one barrier and a prefix sum over the warps give each warp its
 // offsets, a second pass writes: positions in input order (the warps in order, each one's inputs in order)
-// masks (2 words per warp_size inputs, or null): the first pass leaves each warp's two selections there and the second
+// masks (2*(warp_size/32) words per warp_size inputs, or null): the first pass leaves each warp's two selections there and the second
 // reads an input's key only when it is selected, instead of every key again
 template<class Key, class IsA, class IsB, class WriteA, class WriteB>
 static __device__ __forceinline__ void top_k_seg_select(const int n, int * warp_a, int * warp_b, int & total_a, int & total_b,
@@ -637,6 +637,7 @@ static __device__ __forceinline__ void top_k_seg_select(const int n, int * warp_
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int n_warps = TOP_K_ROW_THREADS / warp_size;
     const int lane = threadIdx.x % warp_size, warp = threadIdx.x / warp_size;
+    constexpr int mw = warp_size / 32;   // 32-bit words per ballot mask
     const uint64_t below = (1ull << lane) - 1;
     const int seg = (((n + n_warps - 1) / n_warps) + warp_size - 1) / warp_size * warp_size;
     const int lo = min(n, warp * seg), hi = min(n, lo + seg);
@@ -648,8 +649,13 @@ static __device__ __forceinline__ void top_k_seg_select(const int n, int * warp_
         ca += __popcll(ma);
         cb += __popcll(mb);
         if (masks && lane == 0) {
-            masks[2*(base / warp_size)]     = (uint32_t) ma;
-            masks[2*(base / warp_size) + 1] = (uint32_t) mb;
+            // wave64 (gfx906): a ballot is 64 lanes, two words a mask; wave32 one
+            uint32_t * m = masks + 2*mw*(base / warp_size);
+#pragma unroll
+            for (int w = 0; w < mw; ++w) {
+                m[w]      = (uint32_t) (ma >> (32*w));
+                m[mw + w] = (uint32_t) (mb >> (32*w));
+            }
         }
     }
     if (lane == 0) {
@@ -668,7 +674,13 @@ static __device__ __forceinline__ void top_k_seg_select(const int n, int * warp_
     }
     for (int base = lo; masks && base < hi; base += warp_size) {
         const int i = base + lane;
-        const uint64_t ma = masks[2*(base / warp_size)], mb = masks[2*(base / warp_size) + 1];
+        const uint32_t * m = masks + 2*mw*(base / warp_size);
+        uint64_t ma = 0, mb = 0;
+#pragma unroll
+        for (int w = 0; w < mw; ++w) {
+            ma |= (uint64_t) m[w]      << (32*w);
+            mb |= (uint64_t) m[mw + w] << (32*w);
+        }
         if ((ma >> lane) & 1) {
             write_a(pa + (int) __popcll(ma & below), i, key_of(i));
         }
@@ -794,7 +806,7 @@ static __global__ void top_k_radix_row(
                 [&](int pos, int i, uint32_t) { row_dst[pos] = i; },
                 [&](int pos, int i, uint32_t key) { c_key[pos] = key; c_col[pos] = i; },
                 // the histograms are free until the next pass clears them: the selection's masks go there
-                use_masks && 2*((live + warp_size - 1) / warp_size) <= SUB*NB ? (uint32_t *) &hist[0][0] : nullptr);
+                use_masks && 2*(warp_size/32)*((live + warp_size - 1) / warp_size) <= SUB*NB ? (uint32_t *) &hist[0][0] : nullptr);
             compact = true;
         }
     }

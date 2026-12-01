@@ -528,6 +528,9 @@ static __global__ void quantize_mmq_q8_1(
         int64_t ib;
         if constexpr (scatter) {
             const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
+            if (i < 0 || i >= ne1) {
+                continue;
+            }
             ib = k_block*ne1 + i;
         } else {
             // a row range (row0, ne1_stride: ggml_cuda_moe_block_grouped): one channel, its rows at their place

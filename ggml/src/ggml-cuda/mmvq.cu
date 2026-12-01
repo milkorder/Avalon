@@ -728,19 +728,19 @@ static __global__ void mul_mat_vec_q(
         const uint32_t channel_bias = ids ? channel_x : channel_dst;
         if (threadIdx.x < rows_per_cuda_block && threadIdx.y == 0 &&
             (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
-            // one bias row for every column (the columns are tokens of the same matrix)
+            // a bias: one row for every column (stride 0); an ADD of the result's shape (a residual): each column's row
             if (use_bias) {
                 x_bias = x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    x_biases[j] = x_bias[threadIdx.x];
+                    x_biases[j] = x_bias[j * fusion.x_bias_stride_col + threadIdx.x];
                 }
             }
             if (use_gate_bias) {
                 gate_bias = gate_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    gate_biases[j] = gate_bias[threadIdx.x];
+                    gate_biases[j] = gate_bias[j * fusion.gate_bias_stride_col + threadIdx.x];
                 }
             }
             if constexpr (type == GGML_TYPE_NVFP4) {
@@ -1322,6 +1322,8 @@ static __device__ __forceinline__ void mmvq_chunk_routes(const int32_t * __restr
     }
 }
 
+#include "mmvq-w64.cuh"
+
 // the dot products of mul_mat_vec_q_moe_grouped for nc columns (nc fixed: no test between them), warp-reduced
 template <ggml_type type, int c_rows_per_block, int c_ncols, int nc, bool has_gate, bool flat_k, int pf = 0>
 static __device__ __forceinline__ void mmvq_grouped_dots(
@@ -1644,8 +1646,16 @@ static __device__ __forceinline__ void mul_mat_vec_q_moe_grouped_body(
 #define MMVQ_GROUPED_PASS up_entries, gate_entries, vy, act_ids, groups, fusion, dst, ncols_x, nchannels_y, nrows_x, \
         stride_row_x, stride_channel_y, stride_channel_dst, up_min, up_max, gate_min, gate_max, blockIdx.x, blockIdx.y, gridDim.y, nullptr
 
+// gfx906 (wave64, one-warp blocks): MMVQ_GROUPED_WPE waves per SIMD asked of the register allocation (occupancy);
+// the arithmetic is unchanged (same dot products and order of additions)
+#if defined(GGML_USE_HIP) && defined(__gfx906__) && !defined(MMVQ_GROUPED_WPE)
+#define MMVQ_GROUPED_WPE 3
+#endif
+#ifndef MMVQ_GROUPED_WPE
+#define MMVQ_GROUPED_WPE 1
+#endif
 template <ggml_type type, int c_rows_per_block, bool has_gate, bool has_clamp, bool flat_k, bool q8_out, int pf = 0>
-__launch_bounds__(MMVQ_ENTRY_MAX_WARPS*ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(MMVQ_ENTRY_MAX_WARPS*ggml_cuda_get_physical_warp_size(), MMVQ_GROUPED_WPE)
 static __global__ void mul_mat_vec_q_moe_grouped(MMVQ_GROUPED_ARGS) {
     mul_mat_vec_q_moe_grouped_body<type, c_rows_per_block, has_gate, has_clamp, flat_k, q8_out, pf>(MMVQ_GROUPED_PASS);
 }
@@ -1970,6 +1980,10 @@ static __device__ __forceinline__ void mmvq_grouped_half_body(
         const int bx, const int by, const int gy, unsigned * chunk_cnt) {
     constexpr int c_ncols = MOE_GROUP_COLS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if constexpr (!(warp_size == 32)) {
+        // gfx906 port: this body assumes a 32-lane warp; wave64 callers must take another path
+        NO_DEVICE_CODE;
+    } else {
     static_assert(warp_size == 32, "a half-warp is 16 lanes");
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -2093,6 +2107,7 @@ static __device__ __forceinline__ void mmvq_grouped_half_body(
     if constexpr (!has_clamp) {
         GGML_UNUSED_VARS(up_min, up_max, gate_min, gate_max);
     }
+    } // if constexpr warp_size
 }
 
 template <ggml_type type, bool split_gu, bool smem_grid, bool has_clamp, int lanes = 16>
@@ -2121,6 +2136,10 @@ static __device__ __forceinline__ void mmvq_grouped_sub_body(
         const int bx, const int by, const int gy, unsigned * chunk_cnt, const unsigned target_gu, const unsigned target_dn) {
     constexpr int c_ncols = MOE_GROUP_COLS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if constexpr (!(warp_size == 32 && 32 % lanes == 0)) {
+        // gfx906 port: this body assumes a 32-lane warp; wave64 callers must take another path
+        NO_DEVICE_CODE;
+    } else {
     static_assert(warp_size == 32 && 32 % lanes == 0, "lanes divide a warp of 32");
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -2182,6 +2201,7 @@ static __device__ __forceinline__ void mmvq_grouped_sub_body(
         }
     }
     ggml_cuda_pdl_lc();
+    } // if constexpr warp_size
 }
 
 template <ggml_type type, int lanes>
@@ -2395,10 +2415,12 @@ static void mul_mat_vec_q_moe_entries_launch(
     static const int group_grid = getenv("GGML_CUDA_MOE_GROUP_GRID") ? atoi(getenv("GGML_CUDA_MOE_GROUP_GRID")) : 0;
     const bool grouped = grouped_on && groups && max_group >= 2 && n_hits <= MOE_GROUP_MAX_ROWS;
     const uint32_t grid_y = !grouped ? n_hits : std::max(1u, std::min(n_hits, group_grid > 0 ? (uint32_t) group_grid : 2 * n_hits / max_group));
-    if (q8_dst) {
-        // up / gate / GLU and the q8_1 of the result for down: 2 rows per warp (flat_k), as below
-        GGML_ASSERT(has_gate && nrows_x % QK8_1 == 0 && warp_size == QK8_1 && (int) (ncols_x / ggml_cuda_type_traits<type>::qk) >
-                    2 * (get_vdr_mmvq(type) * warp_size / ggml_cuda_type_traits<type>::qi));
+    // gfx906 port: the fused q8_1 mid write packs 2 rows per 32-lane warp (QK8_1). On wave64
+    // (and any other unmet precondition) fall through to the generic float path and quantize after.
+    const bool q8_fused_ok = q8_dst && has_gate && nrows_x % QK8_1 == 0 && warp_size == QK8_1 &&
+        (int) (ncols_x / ggml_cuda_type_traits<type>::qk) >
+        2 * (get_vdr_mmvq(type) * warp_size / ggml_cuda_type_traits<type>::qi);
+    if (q8_fused_ok) {
         ggml_cuda_mm_fusion_args_device fa{};
         fa.q8_dst = q8_dst;
         fa.q8_stride = q8_stride;
@@ -2512,10 +2534,59 @@ static void mul_mat_vec_q_moe_entries_launch(
             stride_row_x, 0, 0, 0, stride_channel_y, stride_channel_dst,
             1, n_hits, up_min, up_max, gate_min, gate_max);
     };
-    if (short_k) {
-        launch(std::integral_constant<int, 4>{});
-    } else {
-        launch(std::integral_constant<int, 2>{});
+    bool w64_done = false;
+#if defined(GGML_USE_HIP)
+    // gfx906 (wave64): up / gate of the i-quants with grids, tables in LDS (mmvq-w64.cuh), the same results
+    if constexpr (has_gate && mmvq_w64_t<type>::ok) {
+        if (warp_size == 64 && mmvq_w64_on()) {
+            const dim3 bn(((nrows_x + MMVQ_W64_ROWS - 1) / MMVQ_W64_ROWS + MMVQ_W64_WAVES - 1) / MMVQ_W64_WAVES, grid_y);
+            const dim3 bd(64, MMVQ_W64_WAVES);
+            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(bn, bd, 0, stream);
+            const auto go = [&](auto kern) {
+                ggml_cuda_kernel_launch(kern, lp, up_entries, gate_entries, vy, act_ids, groups, chunk_ent, dst, ncols_x,
+                    nchannels_y, nrows_x, stride_row_x, stride_channel_y, stride_channel_dst, up_min, up_max, gate_min, gate_max);
+            };
+            if (grouped) {
+                go(mul_mat_vec_q_moe_gu_w64<type, has_clamp, true>);
+            } else {
+                go(mul_mat_vec_q_moe_gu_w64<type, has_clamp, false>);
+            }
+            w64_done = true;
+        }
+    }
+    // down (no gate): IQ4_NL, Q2_0 when K is one pass of the generic 4-row kernel (mmvq-w64.cuh), the same results
+    if constexpr (!has_gate && mmvq_w64_down_t<type>::ok) {
+        if (warp_size == 64 && mmvq_w64_on() && mmvq_w64_down_on() && mmvq_w64_down_fits<type>(ncols_x) && short_k) {
+            constexpr int RW = 64 / MMVQ_W64_DOWN_G;
+            const dim3 bn(((nrows_x + RW - 1) / RW + MMVQ_W64_DOWN_WAVES - 1) / MMVQ_W64_DOWN_WAVES, grid_y);
+            const dim3 bd(64, MMVQ_W64_DOWN_WAVES);
+            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(bn, bd, 0, stream);
+            const auto go = [&](auto kern) {
+                ggml_cuda_kernel_launch(kern, lp, up_entries, vy, act_ids, groups, chunk_ent, dst, ncols_x,
+                    nchannels_y, nrows_x, stride_row_x, stride_channel_y, stride_channel_dst);
+            };
+            if (grouped) {
+                go(mul_mat_vec_q_moe_down_w64<type, true>);
+            } else {
+                go(mul_mat_vec_q_moe_down_w64<type, false>);
+            }
+            w64_done = true;
+        }
+    }
+#endif
+    if (!w64_done) {
+        if (short_k) {
+            launch(std::integral_constant<int, 4>{});
+        } else {
+            launch(std::integral_constant<int, 2>{});
+        }
+    }
+    if (q8_dst) {
+        // gfx906 port: fused q8_1 mid write is 32-lane only; same float + quantize path as GGML_CUDA_MOE_Q8_FUSED=0
+        GGML_ASSERT(has_gate && nrows_x % QK8_1 == 0 && q8_stride > 0);
+        quantize_row_q8_1_cuda(dst, nullptr, q8_dst, type, nrows_x, nrows_x,
+            (int64_t) n_hits * nrows_x, (int64_t) n_hits * nrows_x,
+            (int64_t) q8_stride * QK8_1, n_hits, 1, 1, stream);
     }
 }
 
@@ -3128,6 +3199,11 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->x_bias->ne[1] == src0->ne[2]);
             fusion_local.x_bias = fusion->x_bias->data;
+            // an ADD of the result's shape (the fused ADD of ggml_cuda_graph_evaluate, a residual): one row a column
+            if (!ids && fusion->x_bias->ne[1] > 1) {
+                GGML_ASSERT(fusion->x_bias->ne[1] == dst->ne[1] && fusion->x_bias->nb[0] == sizeof(float));
+                fusion_local.x_bias_stride_col = fusion->x_bias->nb[1] / sizeof(float);
+            }
         }
         if (fusion->gate) {
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
@@ -3138,6 +3214,10 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->gate_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->gate_bias->ne[1] == src0->ne[2]);
             fusion_local.gate_bias = fusion->gate_bias->data;
+            if (!ids && fusion->gate_bias->ne[1] > 1) {
+                GGML_ASSERT(fusion->gate_bias->ne[1] == dst->ne[1] && fusion->gate_bias->nb[0] == sizeof(float));
+                fusion_local.gate_bias_stride_col = fusion->gate_bias->nb[1] / sizeof(float);
+            }
         }
         if (fusion->x_scale) {
             GGML_ASSERT(fusion->x_scale->type == GGML_TYPE_F32);

@@ -329,6 +329,10 @@ struct ggml_moe_cache_api {
     // GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB, is never discovered: its layer has no shape); 1 otherwise, an unknown layer
     // included (a draft's, before its first presentation)
     int  (*hosts)(void * session, const void * gate, const void * up, const void * down);
+    // 1 when the hosted MMQ prefill (or the ring) still has cache entries pinned and
+    // prefill_unpin has not run yet. The scheduler uses this when prefill_pinned was
+    // not set (hosted MMQ does not go through the prefetch-ring path).
+    int  (*prefill_needs_unpin)(void * session);
 };
 
 GGML_API struct ggml_moe_cache_api ggml_moe_cache;

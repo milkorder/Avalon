@@ -551,8 +551,13 @@ void ggml_cuda_mul_mat_q(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
+        // ids_src1 is only written for (token, slot) the helper emits. A missed write
+        // leaves pool garbage; the scatter quant kernel then uses it as a compact row.
+        // Do not fill ids_dst with 0xFF: the last MMQ tile may read J_best-1 pad slots.
+        CUDA_CHECK(cudaMemsetAsync(ids_src1, 0xFF, sizeof(int32_t) * (size_t) ne_get_rows, stream));
+        const int n_tokens_ids = (int) ((ids->ne[1] < ne12) ? ids->ne[1] : ne12);
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1, ids_dst, expert_bounds,
-            ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+            ne02, n_tokens_ids, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
         CUDA_CHECK(cudaGetLastError());
         if (int * counts = ggml_cuda_moe_prefill_counts(src0->name, (int) ne02)) {
             ggml_cuda_moe_count_rows(expert_bounds, counts, (int) ne02, stream);
@@ -588,8 +593,9 @@ void ggml_cuda_mul_mat_q(
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
         } else if (dedup_bcast) {
+            const int64_t n_tokens_ids = (ids->ne[1] < ne12) ? ids->ne[1] : ne12;
             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1, src1_q8_1, src0->type, ne10,
-                                    /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+                                    /*stride_token=*/s12, ne10_padded, n_tokens_ids, ne11_flat, n_expert_used, stream);
         } else {
             quantize_mmq_q8_1_cuda(src1_d, ids_src1, src1_q8_1, src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
@@ -650,6 +656,42 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS
+
+    // Runtime override of the compile-time GGML_CUDA_FORCE_CUBLAS switch.
+    static const bool force_cublas = getenv("GGML_CUDA_FORCE_CUBLAS") && atoi(getenv("GGML_CUDA_FORCE_CUBLAS")) != 0;
+    if (force_cublas) {
+        return false;
+    }
+
+    // gfx906 / Vega 20 (MI50): isolated dense and packed MUL_MAT_ID MMQ match CPU
+    // (n=9..512, including the model's 512-expert / 10-used shapes). The default
+    // n_ubatch=512 full-model graph can still segfault with dense MMQ, and grouped
+    // q8_1 scratch reuse decodes as "3"s. Default stays off (hipBLAS, see ac2d0c41d).
+    // Opt-in: GGML_CUDA_FORCE_MMQ=2 (dense only) and -ub 256 (~132 tok/s prefill).
+    // FORCE_MMQ=1 also enables MoE/id MMQ. Packed unit tests pass. Hosted moe-cache prefill uses mul_mat_q / ID_MMQ
+    // (resident cache + scratch for misses) when FORCE_MMQ=1; GGML_CUDA_MOE_HOSTED_MMQ=0
+    // keeps the MMV+CPU path. Vega 20 warmup hangs (HSA LoadFinalizer /
+    // HandleInsufficientScratch around QSA / GDN) are mitigated by a 64 MiB
+    // HSA_SCRATCH_SINGLE_LIMIT, HSA_NO_SCRATCH_RECLAIM, and a scratch prime in
+    // ggml_cuda_prime_queues. Scratch reuse is disabled in
+    // ggml_cuda_add_mmq_scratch (GGML_CUDA_SCRATCH=1 to re-enable for debug).
+    // Even when forced, skip dense MMQ for ne11 > dense_max (default 256).
+    // GGML_CUDA_MMQ_DENSE_MAX=N raises the cap so a large ubatch can be compared
+    // against hipBLAS without flipping the VEGA20 default (still requires FORCE_MMQ).
+    if (cc == GGML_CUDA_CC_VEGA20) {
+        const int force_mmq = getenv("GGML_CUDA_FORCE_MMQ") ? atoi(getenv("GGML_CUDA_FORCE_MMQ")) : 0;
+        if (force_mmq == 0 || (force_mmq != 1 && n_experts > 0)) {
+            return false;
+        }
+        static const int dense_max = [] {
+            const char * v = getenv("GGML_CUDA_MMQ_DENSE_MAX");
+            const int n = v ? atoi(v) : 256;
+            return n < 1 ? 1 : n;
+        }();
+        if (n_experts == 0 && ne11 > dense_max) {
+            return false;
+        }
+    }
 
     bool mmq_supported;
 
@@ -1105,6 +1147,7 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
         ggml_cuda_mm_ids_sorted((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(), ids_scratch.get(),
             (int) n_expert, (int) n_tok, (int) n_used, (int) (ids->nb[1] / ggml_element_size(ids)), stream);
     } else {
+        CUDA_CHECK(cudaMemsetAsync(ids_src1.get(), 0xFF, sizeof(int32_t) * (size_t) rows, stream));
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(), n_expert, n_tok,
             n_used, 1, ids->nb[1] / ggml_element_size(ids), x->nb[2] / x->nb[1], /*write_inverse =*/ true, stream);
     }

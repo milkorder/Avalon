@@ -9,6 +9,10 @@
 template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp = gdn_cols_per_warp, bool replay = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const gated_delta_net_args a) {
+    // n_tokens<=0: used by ggml_cuda_prime_gdn_modules (1-block LoadFinalizer, no memory traffic)
+    if (a.n_tokens <= 0) {
+        return;
+    }
     gated_delta_net_body<S_v, KDA, keep_rs_t, cols_per_warp, replay>(a, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.y,
                                                                       blockDim.y, threadIdx.x);
 }
@@ -262,4 +266,36 @@ void ggml_cuda_op_gated_delta_net_fused_cache(
 
 const ggml_tensor * ggml_cuda_gdn_state_gather_of(const ggml_backend_cuda_context & ctx, const ggml_tensor * state) {
     return ggml_cuda_gathered_rows_of(ctx, state);
+}
+
+
+void ggml_cuda_prime_gdn_modules() {
+    // hipFuncGetAttributes aborts this ROCm ("Cannot retrieve Static function,
+    // error: 200") even for non-static template kernels. A 0-block launch goes
+    // through the host stub and forces LoadFinalizer without running the body.
+    gated_delta_net_args a = {};
+    a.n_tokens = 0;
+    a.nwarps = 4;
+    // 0-block launches are a no-op on this HIP and do not run LoadFinalizer.
+    // 1 block with the real CTA shape (lane x 4 warps) and n_tokens=0 returns
+    // immediately after the module is finalized.
+#define GGML_CUDA_PRIME_GDN_SV(KDA, KRS, R, SV) \
+    do { dim3 b((unsigned)((SV) < 64 ? (SV) : 64), 4, 1); \
+         gated_delta_net_cuda<SV, KDA, KRS, 1, R><<<dim3(1), b>>>(a); \
+         gated_delta_net_cuda<SV, KDA, KRS, gdn_cols_per_warp, R><<<dim3(1), b>>>(a); } while (0)
+#define GGML_CUDA_PRIME_GDN(KDA, KRS, R) \
+    GGML_CUDA_PRIME_GDN_SV(KDA, KRS, R, 16); \
+    GGML_CUDA_PRIME_GDN_SV(KDA, KRS, R, 32); \
+    GGML_CUDA_PRIME_GDN_SV(KDA, KRS, R, 64); \
+    GGML_CUDA_PRIME_GDN_SV(KDA, KRS, R, 128)
+    GGML_CUDA_PRIME_GDN(false, false, false);
+    GGML_CUDA_PRIME_GDN(false, false, true);
+    GGML_CUDA_PRIME_GDN(false, true,  false);
+    GGML_CUDA_PRIME_GDN(true,  false, false);
+    GGML_CUDA_PRIME_GDN(true,  false, true);
+    GGML_CUDA_PRIME_GDN(true,  true,  false);
+#undef GGML_CUDA_PRIME_GDN
+#undef GGML_CUDA_PRIME_GDN_SV
+    (void) cudaDeviceSynchronize();
+    (void) cudaGetLastError();
 }

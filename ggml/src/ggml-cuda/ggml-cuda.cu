@@ -300,8 +300,7 @@ static int ggml_cuda_parse_id(const char * devName) {
 // is sized by ROCr for every wave the device can hold (84 CUs x 32 waves x 32 lanes x 576 B = 47.25 MiB) when it is
 // under HSA_SCRATCH_SINGLE_LIMIT (default 140 MiB), and for the dispatch's grid above it: the target's 8192-token
 // batches 42.7 MiB (47.25 for the reservation's grid, which fills the device), the MTP draft's 256-token batches
-// under 1 MiB (with the 140 MiB scratch of the first kernel that used any: 234.5 -> 48 MiB). 1 MiB is under the device-wide size of any kernel that spills (16 B x 86016 lanes = 1.3 MiB), so every
-// one is sized on its dispatch; ggml_cuda_prime_queues repeats the largest dispatch before the MoE cache is sized. An
+// under 1 MiB (with the 140 MiB scratch of the first kernel that used any: 234.5 -> 48 MiB). On Vega 20 the 1 MiB dispatch-sized setting caused HandleInsufficientScratch / LoadFinalizer hangs during warmup (QSA / GDN) when scratch had to grow mid-graph. The default is therefore 64 MiB (under ROCr's 140 MiB), so the first spilling kernel reserves the device-wide area once; HSA_NO_SCRATCH_RECLAIM keeps it. ggml_cuda_prime_queues also launches a 2 KiB/thread prime on Vega 20 before the MoE cache is sized. An
 // explicit HSA_SCRATCH_SINGLE_LIMIT is kept.
 //
 // ROCclr pins the host pages of a copy from pageable memory larger than GPU_PINNED_MIN_XFER_SIZE (128 MiB: the prefetch
@@ -321,12 +320,23 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     };
     set_default("GPU_MAX_HW_QUEUES", hw_queues);
     set_default("ROCBLAS_DEVICE_MEMORY_SIZE", "65536");
-    set_default("HSA_SCRATCH_SINGLE_LIMIT", "1048576");
+    set_default("HSA_SCRATCH_SINGLE_LIMIT", "67108864");
+    set_default("HSA_NO_SCRATCH_RECLAIM", "1");
     set_default("GPU_PINNED_MIN_XFER_SIZE", "1048576");
 #else
     setenv("GPU_MAX_HW_QUEUES", hw_queues, /*overwrite =*/ 0);
     setenv("ROCBLAS_DEVICE_MEMORY_SIZE", "65536", /*overwrite =*/ 0);
-    setenv("HSA_SCRATCH_SINGLE_LIMIT", "1048576", /*overwrite =*/ 0);
+    setenv("HSA_SCRATCH_SINGLE_LIMIT", "67108864", /*overwrite =*/ 0);
+    // Vega 20: HandleInsufficientScratch during warmup (QSA / GDN) hung inside
+    // LoadFinalizer when the 1 MiB dispatch-sized scratch had to grow mid-graph,
+    // sometimes while a hosted MoE mailbox was waiting. 64 MiB is under ROCr's
+    // 140 MiB default, so the first spilling kernel reserves the device-wide
+    // area (~47 MiB) once. An explicit HSA_SCRATCH_SINGLE_LIMIT is kept.
+    setenv("HSA_NO_SCRATCH_RECLAIM", "1", /*overwrite =*/ 0);
+    // Do not set HIP_ENABLE_DEFERRED_LOADING=0: on this ROCm 7.14, eager
+    // module load plus hipFuncGetAttributes on a static __global__ (including
+    // k_scratch_prime below) aborts with "Cannot retrieve Static function,
+    // error: 200". QSA/GDN/mk are primed with 0-block launches instead.
     setenv("GPU_PINNED_MIN_XFER_SIZE", "1048576", /*overwrite =*/ 0);
     // the prompt's expert ring (GGML_CUDA_MOE_RING_PREFILL, as on NVIDIA below): RX 7900 XT, 262k context with MTP, ABBA,
     // prefill and steps as with the prefetch's 4 slots, 900 MiB lent by the cache during a prefill instead of 1 800 and
@@ -905,9 +915,13 @@ static scratch_prime_t ggml_cuda_pick_scratch_prime(size_t bytes, size_t & got) 
     static const auto kernels = ggml_cuda_scratch_primes(std::make_index_sequence<128>{});
     static std::vector<size_t> sizes;
     if (sizes.empty()) {
-        for (scratch_prime_t k : kernels) {
-            cudaFuncAttributes attr = {};
-            sizes.push_back(cudaFuncGetAttributes(&attr, (const void *) k) == cudaSuccess ? attr.localSizeBytes : 0);
+        // Do not hipFuncGetAttributes these static k_scratch_prime templates:
+        // this ROCm aborts ("Cannot retrieve Static function, error: 200")
+        // instead of returning an error. The template N is the private-memory
+        // request; the compiler may add a little, so this under-estimates
+        // slightly, which is safe for picking a covering prime.
+        for (size_t i = 0; i < kernels.size(); ++i) {
+            sizes.push_back(16 * (i + 1));
         }
     }
     for (size_t i = 0; i < kernels.size(); ++i) {
@@ -930,8 +944,43 @@ void ggml_cuda_prime_queues(int device) {
             k_queue_prime<<<1, 1, 0, 0>>>();
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaStreamSynchronize(0));
+#if defined(GGML_USE_HIP)
+            // Vega 20: force LoadFinalizer and a device-wide scratch reservation
+            // here, before any hosted MoE mailbox can wait during warmup.
+            if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VEGA20) {
+                size_t got = 0;
+                scratch_prime_t k = ggml_cuda_pick_scratch_prime(2048, got);
+                if (k) {
+                    const int threads = 256;
+                    const int blocks = 64;   // 16384 threads * 2 KiB ~= 32 MiB if sized on dispatch
+                    k<<<blocks, threads, 0, 0>>>(nullptr, 0);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaStreamSynchronize(0));
+                    GGML_LOG_INFO("%s: VEGA20: primed %zu B private / thread on %d x %d before MoE cache sizing\n",
+                            __func__, got, blocks, threads);
+                }
+            }
+#endif
             null_primed[device] = true;
         }
+#if defined(GGML_USE_HIP)
+        {
+            static bool modules_primed[GGML_CUDA_MAX_DEVICES] = {};
+            if (!modules_primed[device]) {
+                ggml_cuda_set_device(device);
+                const int64_t t0 = ggml_time_us();
+                ggml_cuda_prime_qsa_modules();
+                ggml_cuda_prime_gdn_modules();
+                ggml_cuda_prime_mk_modules();
+                // 1-block prime may leave a benign last-error; never abort init.
+                (void) cudaGetLastError();
+                const int64_t dt = ggml_time_us() - t0;
+                GGML_LOG_INFO("%s: primed QSA/GDN/mk modules in %.1f ms (LoadFinalizer before warmup)\n",
+                        __func__, dt / 1000.0);
+                modules_primed[device] = true;
+            }
+        }
+#endif
     }
     for (ggml_backend_cuda_context * ctx : g_cuda_contexts) {
         if (ctx->device != device) {
@@ -2920,6 +2969,7 @@ bool ggml_cuda_mul_mat_id_uses_mmq(const ggml_tensor * dst) {
     return ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]);
 }
 
+
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -2963,6 +3013,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
     }
+
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
@@ -7773,7 +7824,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                cgraph->nodes[i + 1]->op == GGML_OP_CPY && cgraph->nodes[i + 1]->type == GGML_TYPE_F16 &&
                                (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_Q4_0)) {
                         kind = MK_GATHER;
-                    } else if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 64 && ggml_cuda_op_mul_mat_use_fwht(node)) {
+                    } else if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 64 && ggml_cuda_op_mul_mat_use_fwht(node) &&
+                               ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {   // gfx906 port
                         kind = MK_FWHT_SR;
                     } else if (node->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
                                cgraph->nodes[i + 2]->op == GGML_OP_ROPE) {
@@ -8120,7 +8172,19 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (graph->graph == nullptr) {
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (cc < GGML_CUDA_CC_VOLTA) {
+            if (!graph->disable_due_to_gpu_arch) {
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+            }
+            graph->disable_due_to_gpu_arch = true;
+        }
+        // gfx906 (Vega 20) and other pre-MFMA GFX9: HIP graphs plus hosted-MoE
+        // mailbox / PLE host-row spin-waits deadlock on the first implicit module
+        // load (hsa_signal_wait_scacquire). The NVIDIA Volta check above does not
+        // fire because AMD compute-capability codes are offset.
+        if (GGML_CUDA_CC_IS_AMD(cc) &&
+            (cc == GGML_CUDA_CC_VEGA20 || cc == GGML_CUDA_CC_VEGA || GGML_CUDA_CC_IS_GCN_APU(cc))) {
             if (!graph->disable_due_to_gpu_arch) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
             }
@@ -8292,6 +8356,18 @@ bool ggml_cuda_moe_block_outputs_elided(const ggml_tensor * down, int cc);      
 
 static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
         ggml_backend_graph_optimize_params * params) {
+    // gfx906 / Vega 20: grouped q8_1 scratch reuse produces wrong matmul values
+    // (default ubatch decoded as "3"s). Isolated MMQ vs CPU is correct.
+    // GGML_CUDA_SCRATCH=1 re-enables the group for debugging; =0 also disables it
+    // on other GPUs via the graph_optimize check.
+    {
+        const char * scratch_env = getenv("GGML_CUDA_SCRATCH");
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (cc == GGML_CUDA_CC_VEGA20 && !(scratch_env && atoi(scratch_env) != 0)) {
+            return;
+        }
+    }
+
     if (params->add_scratch == nullptr) {
         return;
     }

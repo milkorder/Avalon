@@ -3,7 +3,10 @@
 
 // the multi-task kernel: a block finds its task, then runs the original kernel's body for its virtual block
 __launch_bounds__(GGML_CUDA_MK_THREADS, 1)
-static __global__ void k_mk(const ggml_cuda_mk_tasks T) {
+__global__ void k_mk(const ggml_cuda_mk_tasks T) {
+    if (T.n <= 0) {
+        return;
+    }
     int i = 0;
     while (i + 1 < T.n && (int) blockIdx.x >= T.t[i + 1].first_block) {
         i++;
@@ -103,7 +106,10 @@ static __device__ unsigned g_mk_bar_gen   = 0;
 // stages of tasks of class B or C, blocks of 128 threads looping over each task's virtual blocks, a grid barrier
 // between two stages (tasks sorted by stage)
 __launch_bounds__(128, 1)
-static __global__ void k_mk_chain128(const ggml_cuda_mk_tasks T, const int n_stages) {
+__global__ void k_mk_chain128(const ggml_cuda_mk_tasks T, const int n_stages) {
+    if (T.n <= 0 || n_stages <= 0) {
+        return;
+    }
     unsigned gen = ggml_cuda_grid_barrier_start(&g_mk_bar_gen);
     const int tid = threadIdx.x;
     int i = 0;
@@ -178,7 +184,10 @@ static __device__ __attribute__((aligned(256))) unsigned g_mk_bar256[128];   // 
 #define GGML_CUDA_MK_CHAIN256_MAX_BLOCKS 256
 
 __launch_bounds__(GGML_CUDA_MK_THREADS, 1)
-static __global__ void k_mk_chain256(const ggml_cuda_mk_tasks T, const int n_stages) {
+__global__ void k_mk_chain256(const ggml_cuda_mk_tasks T, const int n_stages) {
+    if (T.n <= 0 || n_stages <= 0) {
+        return;
+    }
     unsigned gen = ggml_cuda_grid_barrier_start(&g_mk_bar256[64]);
     const int tid = threadIdx.x;
     int i = 0;
@@ -279,6 +288,9 @@ bool ggml_cuda_mk_add_rope(ggml_cuda_mk * mk, const rms_norm_mul_rope_args & a, 
 }
 
 bool ggml_cuda_mk_add_fwht_set_rows(ggml_cuda_mk * mk, const fwht_set_rows_args & a) {
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;   // gfx906 port: the FWHT set-rows task body is 32-lane only
+    }
     ggml_cuda_mk_payload p;
     p.fwht = a;
     const int rows_per_block = GGML_CUDA_MK_THREADS / WARP_SIZE;
@@ -936,4 +948,21 @@ void ggml_cuda_mk_flush(ggml_cuda_mk * mk, cudaStream_t stream) {
     mk->stage_reads.clear();
     mk->stage_writes.clear();
     mk->n_stages = 1;
+}
+
+
+// Not static: hipFuncGetAttributes on a static __global__ aborts this ROCm
+// ("Cannot retrieve Static function, error: 200"). External linkage lets
+// ggml_cuda_prime_mk_modules load the module at init, before warmup.
+void ggml_cuda_prime_mk_modules() {
+    // hipFuncGetAttributes aborts this ROCm ("Cannot retrieve Static function,
+    // error: 200"). 0-block launches force LoadFinalizer via the host stub.
+    ggml_cuda_mk_tasks T = {};
+    T.n = 0;
+    // 1-block, T.n=0: LoadFinalizer without entering the task loop or grid barrier.
+    k_mk<<<dim3(1), dim3(GGML_CUDA_MK_THREADS)>>>(T);
+    k_mk_chain128<<<dim3(1), dim3(128), 32 * sizeof(float)>>>(T, 0);
+    k_mk_chain256<<<dim3(1), dim3(GGML_CUDA_MK_THREADS)>>>(T, 0);
+    (void) cudaDeviceSynchronize();
+    (void) cudaGetLastError();
 }

@@ -9,11 +9,11 @@
 
 // see ggml_qsa_select: a thread per (slot, query) (the body: qsa-select-body.cuh)
 template <int mode, bool by_pos>
-static __global__ void k_qsa_select(const qsa_select_args a) {
+__global__ void k_qsa_select(const qsa_select_args a) {
     k_qsa_select_body<mode, by_pos>(a, (int64_t) blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y);
 }
 
-static __global__ void k_qsa_fill_neg_inf(half * dst, const int64_t n) {
+__global__ void k_qsa_fill_neg_inf(half * dst, const int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         dst[i] = __float2half(-INFINITY);
@@ -45,8 +45,11 @@ static void qsa_select_launch(ggml_backend_cuda_context & ctx, const ggml_tensor
 // see ggml_qsa_pool_layout: a thread per cell scatters it to its member slot (or block, for the reps); the same thread
 // index also writes the padded slots, which no cell reaches
 template <int mode>
-static __global__ void k_qsa_pool_layout(const int32_t * __restrict__ cell_pos, const int32_t * __restrict__ meta,
+__global__ void k_qsa_pool_layout(const int32_t * __restrict__ cell_pos, const int32_t * __restrict__ meta,
         int32_t * __restrict__ out, const int64_t n_kv, const int64_t n_pool, const int32_t kpool) {
+    if (n_pool <= 0 || !meta || !out) {
+        return;
+    }
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t pos_min = meta[0], n_real = meta[1];
     if constexpr (mode == GGML_QSA_SELECT_POOL_END) {
@@ -80,12 +83,15 @@ static constexpr int qsa_tiles_threads = 512;
 static constexpr int qsa_tiles_max_kv  = 480 << 10;   // the bitmap: 60 KiB, under the 64 KiB of a block with the scan's
 
 template <bool by_pos>
-static __global__ void k_qsa_tile_rows(const int32_t * __restrict__ sel, const float * __restrict__ top_score,
+__global__ void k_qsa_tile_rows(const int32_t * __restrict__ sel, const float * __restrict__ top_score,
         int32_t * __restrict__ lists, const int64_t n_sel, const int64_t n_top, const int64_t n_kv, const int32_t kpool,
         const int64_t s_sel, const int64_t s_score, const int64_t n_t, const int32_t ncols, const int64_t n_list, const int64_t n_tiles) {
     extern __shared__ uint32_t bits[];
     __shared__ int32_t warp_sums[qsa_tiles_threads / 32];
     __shared__ int32_t base;
+    if (n_tiles <= 0 || n_t <= 0 || n_sel <= 0) {
+        return;
+    }
     const int64_t tile = blockIdx.x;
     const int n_words = (int) ((n_kv + 31) / 32);
     for (int w = threadIdx.x; w < n_words; w += blockDim.x) {
@@ -163,11 +169,14 @@ static __global__ void k_qsa_tile_rows(const int32_t * __restrict__ sel, const f
 
 // The tile mask: a block per (tile, query), the row at -inf, then each chosen cell at its place in the tile's list
 template <bool by_pos>
-static __global__ void k_qsa_tile_mask(const int32_t * __restrict__ sel, const float * __restrict__ top_score,
+__global__ void k_qsa_tile_mask(const int32_t * __restrict__ sel, const float * __restrict__ top_score,
         const void * __restrict__ vis, const int32_t * __restrict__ tok_pos, const int32_t * __restrict__ lists,
         half * __restrict__ dst, const int64_t n_sel, const int64_t n_top, const int64_t n_kv, const int32_t kpool,
         const int64_t s_sel, const int64_t s_score, const int64_t s_mask, const int64_t n_t, const int32_t ncols,
         const int64_t n_list, const int64_t n_tiles) {
+    if (!dst || n_tiles <= 0 || n_list <= 0) {
+        return;
+    }
     const int64_t tile = blockIdx.x;
     const int     j    = blockIdx.y;
     half * m = dst + (tile*ncols + j)*n_list;
@@ -205,11 +214,14 @@ static __global__ void k_qsa_tile_mask(const int32_t * __restrict__ sel, const f
 // batch has tokens where the tiles of 16 have a sixteenth. The same bitmap of the context, read in one round: a thread
 // counts its own run of words, one scan over the block places it, it writes its cells (the tile kernel scans the words
 // a block's width at a time: 16 rounds of 3 barriers at 262k cells).
-static __global__ void k_qsa_query_rows(const int32_t * __restrict__ sel, const float * __restrict__ top_score,
+__global__ void k_qsa_query_rows(const int32_t * __restrict__ sel, const float * __restrict__ top_score,
         int32_t * __restrict__ lists, const int64_t n_sel, const int64_t n_top, const int64_t n_kv, const int32_t kpool,
         const int64_t s_sel, const int64_t s_score, const int64_t n_t, const int64_t n_list) {
     extern __shared__ uint32_t bits[];
     __shared__ int32_t warp_sums[qsa_tiles_threads / 32 + 1];
+    if (n_t <= 0 || n_sel <= 0) {
+        return;
+    }
     const int64_t t = blockIdx.x;
     const int n_words = (int) ((n_kv + 31) / 32);
     const int per     = (n_words + (int) blockDim.x - 1) / (int) blockDim.x;   // words a thread, in a run
@@ -278,7 +290,7 @@ static __global__ void k_qsa_query_rows(const int32_t * __restrict__ sel, const 
 
 // Its mask: every cell of a query's list is one it chose, its visibility at its place; -inf past the list's count
 template <bool by_pos>
-static __global__ void k_qsa_query_mask(const int32_t * __restrict__ lists, const void * __restrict__ vis,
+__global__ void k_qsa_query_mask(const int32_t * __restrict__ lists, const void * __restrict__ vis,
         const int32_t * __restrict__ tok_pos, half * __restrict__ dst, const int64_t s_mask, const int64_t n_t, const int64_t n_list) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n_list*n_t) {
@@ -452,7 +464,7 @@ void ggml_cuda_op_qsa_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 // the dense mask of ggml_qsa_select from the selection's parts: slot j < n_top*kpool is cell r = j % kpool of the pool
 // top_k[p = j / kpool] (pool_idxs [kpool, n_pool]), live unless the pool's score is -inf; the slots after are the tail
 template <bool by_pos>
-static __global__ void k_qsa_select_dense_pooled(const int32_t * top_k, const int32_t * pool_idxs, const int32_t * tail,
+__global__ void k_qsa_select_dense_pooled(const int32_t * top_k, const int32_t * pool_idxs, const int32_t * tail,
         const float * score, const void * vis, const int32_t * tok_pos, half * dst,
         const int64_t n_top, const int64_t n_tail, const int64_t n_kv, const int32_t kpool,
         const int64_t s_top, const int64_t s_pool, const int64_t s_tail, const int64_t s_score, const int64_t s_mask,
@@ -719,4 +731,37 @@ int ggml_cuda_try_fuse_qsa_select_rows(ggml_backend_cuda_context & ctx, ggml_cgr
         return 0;
     }
     return last - i;
+}
+
+
+// Not static: hipFuncGetAttributes on a static __global__ aborts this ROCm
+// ("Cannot retrieve Static function, error: 200"). External linkage lets
+// ggml_cuda_prime_qsa_modules load the module at init, before warmup.
+void ggml_cuda_prime_qsa_modules() {
+    // hipFuncGetAttributes aborts this ROCm ("Cannot retrieve Static function,
+    // error: 200"). 1-block launches with empty sizes force LoadFinalizer.
+    qsa_select_args sel = {};
+    k_qsa_fill_neg_inf<<<dim3(1), dim3(256)>>>((half *) nullptr, 0);
+    k_qsa_query_rows<<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, 0);
+    k_qsa_select<GGML_QSA_SELECT_ROWS, false><<<dim3(1), dim3(256)>>>(sel);
+    k_qsa_select<GGML_QSA_SELECT_ROWS, true><<<dim3(1), dim3(256)>>>(sel);
+    k_qsa_select<GGML_QSA_SELECT_MASK, false><<<dim3(1), dim3(256)>>>(sel);
+    k_qsa_select<GGML_QSA_SELECT_MASK, true><<<dim3(1), dim3(256)>>>(sel);
+    k_qsa_select<GGML_QSA_SELECT_DENSE, false><<<dim3(1), dim3(256)>>>(sel);
+    k_qsa_select<GGML_QSA_SELECT_DENSE, true><<<dim3(1), dim3(256)>>>(sel);
+    k_qsa_select<GGML_QSA_SELECT_CAUSAL, false><<<dim3(1), dim3(256)>>>(sel);
+    k_qsa_select<GGML_QSA_SELECT_CAUSAL, true><<<dim3(1), dim3(256)>>>(sel);
+    k_qsa_pool_layout<GGML_QSA_SELECT_POOL_MEMBERS><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, 0, 0, 0);
+    k_qsa_pool_layout<GGML_QSA_SELECT_POOL_REP><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, 0, 0, 0);
+    k_qsa_pool_layout<GGML_QSA_SELECT_POOL_END><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, 0, 0, 0);
+    k_qsa_tile_rows<false><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    k_qsa_tile_rows<true><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    k_qsa_tile_mask<false><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    k_qsa_tile_mask<true><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    k_qsa_query_mask<false><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
+    k_qsa_query_mask<true><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
+    k_qsa_select_dense_pooled<false><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    k_qsa_select_dense_pooled<true><<<dim3(1), dim3(256)>>>(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    (void) cudaDeviceSynchronize();
+    (void) cudaGetLastError();
 }

@@ -1522,6 +1522,11 @@ void ggml_cuda_unregister_context(ggml_backend_cuda_context * ctx);
 // private memory, a kernel with as much (the queue's scratch, sized at the first dispatch that needs it for the whole
 // device whatever the grid), so that neither is allocated later, past the cache's reserve
 void ggml_cuda_prime_queues(int device);
+// Load QSA / GDN / mk device modules at init (cudaFuncGetAttributes), before any
+// hosted MoE mailbox can wait. Avoids HIP LoadFinalizer hangs during warmup.
+void ggml_cuda_prime_qsa_modules();
+void ggml_cuda_prime_gdn_modules();
+void ggml_cuda_prime_mk_modules();
 
 struct ggml_cuda_mk;   // mk.cuh
 
@@ -1826,6 +1831,10 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
     const void * gate_bias = nullptr;
+    // the biases' column stride in floats: 0 for one row added to every column (a bias), the row of each column for an ADD
+    // of the result's shape (a residual: one row a token)
+    uint32_t     x_bias_stride_col    = 0;
+    uint32_t     gate_bias_stride_col = 0;
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
     ggml_glu_op glu_op;

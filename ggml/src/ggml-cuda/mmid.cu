@@ -126,11 +126,19 @@ static __global__ void mm_ids_helper(
                 // Whether the threads at this token position have used the expert:
                 const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
 
-                // Do a scan over threads at lower token positions in warp to get the correct index for writing data:
+                // Do a scan over threads at lower token positions in warp to get the correct index for writing data.
+                // Use width-only shuffles on HIP: the 32-bit __*_sync mask does not cover a 64-lane gfx9 wave,
+                // so a broadcast from lane 63 with mask 0xFFFFFFFF can leave high (and sometimes all) lanes
+                // with a stale it_compact. Missed inverse-map writes then make quantize_scatter use
+                // uninitialized compact-row indices (OOB on a fresh pool; in-range leftovers after a prior MMQ).
                 int it_compact_add_lower = 0;
 #pragma unroll
                 for (int offset = neu_padded; offset < warp_size; offset += neu_padded) {
+#if defined(GGML_USE_HIP)
+                    const int tmp = __shfl_up(it_compact_add_self, offset, warp_size);
+#else
                     const int tmp = __shfl_up_sync(0xFFFFFFFF, it_compact_add_self, offset, warp_size);
+#endif
                     if (lane >= offset) {
                         it_compact_add_lower += tmp;
                     }
@@ -141,7 +149,11 @@ static __global__ void mm_ids_helper(
                 }
 
                 // The thread with the highest index in the warp always has the sum over the whole warp, use it to increment all threads:
+#if defined(GGML_USE_HIP)
+                it_compact += __shfl(it_compact_add_lower + it_compact_add_self, warp_size - 1, warp_size);
+#else
                 it_compact += __shfl_sync(0xFFFFFFFF, it_compact_add_lower + it_compact_add_self, warp_size - 1, warp_size);
+#endif
             }
         }
     }

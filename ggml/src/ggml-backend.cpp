@@ -2380,8 +2380,14 @@ static size_t ggml_sched_prefetch_ring_half(size_t slot_bytes) {
 // the entries the last prefill graph read in place go back to the cache once that graph is done with them (each
 // prefetched split records prefetch_free behind its kernels); before anything that may lend, borrow or move entries
 static void ggml_backend_sched_prefill_unpin(ggml_backend_sched_t sched) {
-    if (!sched->prefill_pinned) {
+    const bool hosted_pins = sched->moe_cache_session && ggml_moe_cache.prefill_needs_unpin
+        && ggml_moe_cache.prefill_needs_unpin(sched->moe_cache_session);
+    if (!sched->prefill_pinned && !hosted_pins) {
         return;
+    }
+    // Hosted MMQ no longer waits per layer; finish those kernels before pins go.
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_synchronize(sched->backends[i]);
     }
     for (int b = 0; b < sched->n_backends; b++) {
         ggml_sched_prefetch & pf = sched->pf[b];
