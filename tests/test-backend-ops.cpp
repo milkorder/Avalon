@@ -11390,6 +11390,48 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // TBO_MTP906=1: only the shapes of the qwen4exp MTP draft step and its verification on gfx906 (a short grid)
+    if (getenv("TBO_MTP906") != nullptr) {
+        // the draft cut LM head (Q8_0, 65,536 rows) and the target head shape, one column
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 65536, 1, 2560, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 1, 5120, {1, 1}, {1, 1})); // eh_proj
+        for (int64_t n = 1; n <= 5; ++n) {
+            // the draft experts (IQ3_K up/gate, IQ4_NL down) and the target experts at the verification widths
+            for (ggml_type type_a : {GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false, 640, n, 2560));
+                if (640 % ggml_blck_size(type_a) == 0) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false, 2560, n, 640));
+                }
+            }
+        }
+        // the draft borrows the target token_embd (IQ3_S)
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ3_S, 2560, 4096, 1, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ3_S, 2560, 4096, 5, 1, 1, false));
+        for (int64_t n = 2; n <= 5; ++n) {
+            // Qwen3.8 linear attention: 16 k heads, 48 v heads (v_repeat 3), head 128; K = n snapshots for the rollback
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3, false, false, 1));
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3, false, false, n));
+            for (int n_prefix : {0, 1, 3}) {
+                if (n <= 4) { // the deferred commit keeps a window of 4 (llama-memory-recurrent: defer = n <= gdn_w)
+                    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 3, n, n_prefix, n_prefix % 2, true, false));
+                }
+                test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 3, n, n_prefix, n_prefix % 2, false, false));
+            }
+            // dense attention: head 256, 24 q heads over 2 kv heads; target f16 KV, draft q8_0 KV
+            for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                for (int64_t kv : {512, 4096}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, n, true, false, 0, 0, GGML_PREC_F32, t, t));
+                }
+            }
+        }
+        for (int64_t ncols : {65536, 248320}) {
+            for (int k : {1, 4, 8}) {
+                test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 1, 1, 1}, k, false));
+                test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 5, 1, 1}, k, false));
+            }
+        }
+        return test_cases;
+    }
     std::default_random_engine rng(0);
 
     // unary ops
@@ -12649,6 +12691,46 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // a src1 with a nonzero mean, for the zero points and mins of quantized src0 types
         for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
             test_cases.emplace_back(new test_mul_mat_pos(type_a, GGML_TYPE_F32, 1000, n, 1024, {1, 1}, {1, 1}));
+        }
+    }
+
+    // gfx906 MMQ tile widths past the previous n<=16 coverage. n=19/24 select J=24,
+    // which the cases above never used; also 32/40/48/64/128/256/512 and the model's
+    // main quantized types and shapes (attn k=m=2560, expert up m=640 k=2560, down m=2560 k=640).
+    // Qwen3.8-Flash-Next prefill of a 19-token "hello" actually runs dense MMQ at n=15
+    // (hc_mixed / shexp / attn_qkv 10240, attn_q 12288, attn_k/v 512, ssm_out 6144).
+    for (int64_t n : {9, 15, 19, 24, 32, 40, 48, 64, 128, 256, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ2_XXS,
+                                 GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL,
+                                 GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+            for (auto [m, k] : { std::pair<int64_t,int64_t>{2560, 2560}, {640, 2560}, {2560, 640}, {6144, 2560}, {2560, 6144},
+                                 {10240, 2560}, {12288, 2560}, {512, 2560} }) {
+                if (k % ggml_blck_size(type_a) != 0) {
+                    continue;
+                }
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+        // fused residual add (MUL_MAT_ADD) at the same batches; MMVQ fusion was already fixed for n<=8
+        for (ggml_type type_a : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL,
+                                 GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+            if (2560 % ggml_blck_size(type_a) != 0) {
+                continue;
+            }
+            for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_RES_INPLACE}) {
+                test_cases.emplace_back(new test_mul_mat_add(type_a, 2560, n, 2560, mode));
+            }
+        }
+        // Qwen3.8-Flash-Next MoE: 512 experts, 10 used, expert FF 640, hidden 2560
+        for (ggml_type type_a : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                                 GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0, GGML_TYPE_IQ3_S, GGML_TYPE_Q4_K}) {
+            if (2560 % ggml_blck_size(type_a) != 0) {
+                continue;
+            }
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false, 640, n, 2560));
+            if (640 % ggml_blck_size(type_a) == 0) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false, 2560, n, 640));
+            }
         }
     }
 
