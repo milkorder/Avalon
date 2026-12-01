@@ -2120,6 +2120,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
 
     const bool small = !cparams.pipeline_parallel && ubatch.n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS;
+    // A small ubatch (warmup n=2, decode n=1) uses galloc_small and gives the
+    // worst-case ubatch compute loan back to the MoE cache. The first large
+    // prefill must borrow it again before alloc_graph; otherwise it can sit on
+    // a leftover small buffer or fail to grow under a tight HIP reserve.
+    // Reserve before get_gf_res_*: sched_reserve may reset those result objects.
+    if (!small && sched && !ggml_backend_sched_compute_borrowed(sched.get())) {
+        sched_need_reserve = true;
+        sched_reserve();
+    }
     auto * res = small ? get_gf_res_small(ubatch) : get_gf_res_prev();
     ggml_backend_sched_set_small(sched.get(), small);
     auto * gf  = res->get_gf();

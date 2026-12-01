@@ -152,7 +152,12 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
+    // zero R/S/PLE (and snapshot planes) for one cell; used when a sequence is
+    // removed and when find_slot would otherwise treat a dirty unused cell as
+    // the "zero" initial state (n_seq_max==1 reuses that cell as rs_z)
+    void clear_cell_data(uint32_t cell_id);
 };
+
 
 class llama_memory_recurrent_context : public llama_memory_context_i {
 public:

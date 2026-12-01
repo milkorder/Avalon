@@ -301,6 +301,11 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 }
                 cells[i].pos = -1;
                 cells[i].src = -1;
+                // seq_rm used to drop only metadata. The R/S/PLE rows were left
+                // dirty, and find_slot can pick that same cell as rs_z ("zero"
+                // initial state), so the next request started from the previous
+                // sequence's recurrent/conv state (s_code depended on request order).
+                clear_cell_data(i);
                 if (new_head == size) {
                     new_head = i;
                 }
@@ -767,16 +772,23 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             }
         }
 
+        bool need_zero_rs = false;
         for (int i = min; i <= max; ++i) {
             if (cells[i].src < 0) {
                 GGML_ASSERT(rs_z >= 0);
                 cells[i].src0 = rs_z;
+                need_zero_rs = true;
             } else {
                 // Stage the source ids for all used cells to allow correct seq_* behavior
                 // and still make these values available when setting the inputs
                 cells[i].src0 = cells[i].src;
             }
             cells[i].src = i; // avoid moving or clearing twice
+        }
+        // With one sequence the unreferenced "zero" cell is often the same row
+        // that still holds the previous request's state. Zero it before use.
+        if (need_zero_rs && rs_z >= 0) {
+            clear_cell_data((uint32_t) rs_z);
         }
     }
 
@@ -1367,6 +1379,44 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
         if (p_l[il] != nullptr) {
             const size_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
             llama_clear_tensor_data(p_l[il], cell_head * p_size_row, cell_count * p_size_row);
+        }
+    }
+}
+
+void llama_memory_recurrent::clear_cell_data(uint32_t cell_id) {
+    if (is_empty() || cell_id >= size) {
+        return;
+    }
+
+    const uint32_t n_layer  = hparams.n_layer();
+    const uint32_t n_planes = 1 + n_rs_seq;
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (r_l[il] != nullptr) {
+            const size_t r_size_row = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+            for (uint32_t p = 0; p < n_planes; ++p) {
+                llama_clear_tensor_data(r_l[il], (size_t) (cell_id + p * size) * r_size_row, r_size_row);
+            }
+        }
+        if (s_l[il] != nullptr) {
+            const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const uint32_t s_planes = gdn_replay ? 1 : n_planes;
+            for (uint32_t p = 0; p < s_planes; ++p) {
+                const uint32_t row = cell_id + p * size;
+                if ((int64_t) row < s_l[il]->ne[1]) {
+                    llama_clear_tensor_data(s_l[il], (size_t) row * s_size_row, s_size_row);
+                }
+            }
+        }
+        if (p_l[il] != nullptr) {
+            const size_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+            for (uint32_t p = 0; p < n_planes; ++p) {
+                llama_clear_tensor_data(p_l[il], (size_t) (cell_id + p * size) * p_size_row, p_size_row);
+            }
+        }
+        // gdn_replay is n_seq_max==1 only; the stash is not per-cell
+        if (gdn_replay && st_l[il] != nullptr) {
+            llama_clear_tensor_data(st_l[il], 0, ggml_nbytes(st_l[il]));
         }
     }
 }
