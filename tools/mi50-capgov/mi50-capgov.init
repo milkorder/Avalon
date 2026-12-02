@@ -1,0 +1,49 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          mi50-capgov
+# Required-Start:    $local_fs $syslog mi50-fan
+# Required-Stop:     $local_fs mi50-fan
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: MI50 prefill power-cap governor (225 W prefill, 140 W otherwise)
+### END INIT INFO
+# Start after mi50-fan.sh. On stop, the daemon writes 140 W; we write it again after it exits.
+DAEMON=/usr/local/sbin/mi50-capgov.py
+PYTHON=/usr/bin/python3
+PIDFILE=/run/mi50-capgov.pid
+DEFAULTS=/etc/default/mi50-capgov
+# PCI 0000:0b:00.0 is this machine. Adjust it for other machines.
+CAP=/sys/bus/pci/devices/0000:0b:00.0/hwmon
+[ -r "$DEFAULTS" ] && . "$DEFAULTS"
+export GOV_PORTS GOV_PORT GOV_HIGH_W GOV_LOW_W GOV_MIN_TOK GOV_POLL GOV_TJ_MAX_C GOV_LOG GOV_AUTH_FILE
+GOV_LOG=${GOV_LOG:-/var/log/mi50-capgov.log}
+
+cap140() {
+    for f in $CAP/hwmon*/power1_cap; do
+        [ -w "$f" ] && echo 140000000 > "$f" && return 0
+    done
+    return 1
+}
+
+case "$1" in
+  start)
+    [ -x "$DAEMON" ] || { echo "missing $DAEMON"; exit 1; }
+    start-stop-daemon --start --background --make-pidfile --pidfile "$PIDFILE" \
+      --exec "$PYTHON" -- "$DAEMON"
+    ;;
+  stop)
+    start-stop-daemon --stop --pidfile "$PIDFILE" --retry 5
+    rm -f "$PIDFILE" /run/mi50-power-cap-uw
+    cap140
+    ;;
+  restart) $0 stop; $0 start ;;
+  status)
+    if [ -f "$PIDFILE" ] && pid=$(cat "$PIDFILE") && [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
+      echo running
+      exit 0
+    fi
+    echo stopped
+    exit 1
+    ;;
+  *) echo "usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

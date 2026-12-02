@@ -1,0 +1,13 @@
+# MI50 power-cap governor. Ports are the known MI50 servers on loopback.
+# 8095 = Strata (serve-flash.sh), 8097 = Avalon llama-server, 8098 = Maya.
+# 8099 is omitted: it is also used by the RX 6800 loadtest server.
+# These ports are this host. Adjust GOV_PORTS for other machines.
+GOV_PORTS=8095,8097,8098
+GOV_HIGH_W=225
+GOV_LOW_W=140
+GOV_MIN_TOK=1024
+GOV_POLL=0.1
+GOV_TJ_MAX_C=90
+GOV_LOG=/var/log/mi50-capgov.log
+# Bearer token for Strata /slots and /metrics (root-only file). Leave empty if unused.
+GOV_AUTH_FILE=/etc/mi50-capgov.auth
