@@ -1,351 +1,100 @@
-<p align="center"><img src="media/avalon-logo.png" alt="Avalon" width="400"></p>
+# Avalon on the AMD Instinct MI50 32GB (gfx906)
 
-# Avalon
+This is a port of [Avalon](https://github.com/freriadoc/Avalon) (itself a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp)) so that **Qwen3.8-Flash-Next** with MTP speculative decoding runs on one **AMD Instinct MI50 32GB** (gfx906) under **ROCm 7.14**.
 
-**98 tokens/s on an AMD RX 7900 XT (PCIe 3.0, Ryzen 7 3800XT, 64 GB DDR4) for Qwen3.8-Flash-Next (125B MoE).**
+This page describes our MI50 port. The port's code is on the [`gfx906-pr`](https://github.com/milkorder/Avalon/tree/gfx906-pr) branch. The `main` branch still holds upstream Avalon's code.
 
-**16 GB of RAM is enough:** the 89 GiB model runs at ~49 tokens/s with 16 GB and ~88 with 32 GB, thanks to Avalon's own
-RAM cache of experts ([below](#the-ram-cache-of-experts)).
+The published port is `gfx906-pr` (tip `5bed509dd`, early December 2026). The serving numbers below come from our later daily setup (4 December 2026), which also includes a scratch-cap fix that is **not on `gfx906-pr` yet**.
 
-Avalon is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) built for one model,
-[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (512 experts, 10 active, 48 layers), on one
-consumer GPU with the experts in system RAM. It is not tuned on a flagship machine: every number below comes from a
-desktop most people would call old.
+## What works today
 
-| part | what we have | why it matters |
-|---|---|---|
-| CPU | **AMD Ryzen 7 3800XT** (Zen 2, Ryzen 3000 family, 2019), 8 cores | computes the experts that are not on the GPU |
-| RAM | **DDR4-3200, dual channel** (33 – 35 GB/s measured), 64 GB (16 GB works) | every expert missing from the GPU is read from here |
-| GPU | **AMD Radeon RX 7900 XT 20 GB** (RDNA3, 2022), **ROCm**, no NVIDIA, no CUDA | holds the dense weights, the KV cache and a cache of the hottest experts |
-| bus | **PCIe 3.0 x16** (~14 GB/s), on a B450 board | every expert copied to the GPU goes through it |
+On one MI50 32GB, we serve:
 
-The model is ~89 GiB; the GPU holds ~4.6 GiB of dense weights plus a cache of 9 – 14 GiB of experts, the rest stays in
-RAM, and with less RAM than the experts take (~49 GiB) Avalon reads the missing ones from the disk itself. The disk
-here is an NVMe SSD, a Kingston FURY Renegade (PCIe 4.0) running at PCIe 3.0, ~3.7 GB/s; a SATA SSD was not measured,
-and with less RAM the speed depends on it. Numbers with less RAM: [The RAM cache of experts](#the-ram-cache-of-experts).
+- Model: ISTA **Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS** (2 GGUF shards), plus the MTP head **mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k**. This is not Avalon's IQ3_KS model.
+- Context: **262,144** tokens (`-c 262144`). That is the model's native maximum.
+- MTP: `--spec-type draft-mtp` with draft length 3 and `p-min 0.7`.
+- A scratch-cap environment variable, `GGML_CUDA_MOE_HOSTED_SCRATCH_MAX_MB=1024`. Without a cap, long sessions ran out of VRAM around 60–90k context. With the cap, a full 262k window held.
 
-## Two ideas behind Avalon
+On a real coding job with this daily setup (65 requests, finished cleanly, peak context 146,593, no server errors):
 
-**Squeeze every last drop out of the hardware.** RAM, VRAM, CPU, PCIe link and GPU should all be busy, all the time,
-at their limit. No byte of VRAM sits idle: whatever a phase does not need goes back to the expert cache. Compute
-buffers are lent to the cache between phases and handed back when a graph needs them, the slots of the prefill
-prefetch are borrowed from it, the end of the KV cache past the current context belongs to it until the context grows
-there, and the reserve kept outside it is calculated, not guessed. The CPU computes the missing experts while the GPU
-computes the cached ones. During prefill the PCIe link prefetches the next experts so the GPU hardly ever waits for
-them, while during generation it carries the experts the dispatcher moves to the GPU and the cache fills.
+- Prefill (prompts of 1,000 tokens or more): **594.7 tok/s** (peak 673)
+- Decode: **59.1 tok/s**
+- MTP acceptance: **86.5%**
+- Lowest free VRAM: **4,895 MiB**
 
-**Optimization in partnership with an AI.** The macro optimizations, the architecture and the way the work flows
-between RAM, CPU, PCIe and GPU, come from me and my 30 years of optimization work. The AI first served to build the
-simulators, benchmarks and instrumented measurements that made each decision precise. Then every micro optimization,
-the GPU kernels and CPU kernels above all, was written entirely by Claude Opus 5.5, with me steering. I am only the
-driver; the AI is the engine, and the rest of the car.
+Those speeds are total tokens over total time, not an average of per-request rates. The board was under our usual 140 W cap for decode, with a helper that can raise the cap during prefill.
 
-## Speed
+## Build
 
-[IQ3_KS hybrid](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (2 – 4-bit experts, perplexity close
-to Unsloth's UD-IQ4_XS), greedy decoding, 512 tokens, MTP speculative decoding with 2 draft tokens; best case: mean of 3
-answers, the other rows: median of 2 runs (Nov 1, ROCm 7.2.4):
-
-| case | generation, no MTP | generation, MTP | prefill, no MTP / MTP |
-|---|---|---|---|
-| 32k context, short prompt, warm cache | 66.1 t/s | **98.4 t/s** | — |
-| 32k context, 32k filled | 62.3 t/s | 88.0 t/s | 1,854 / 1,680 t/s |
-| 256k context, 131k filled | 60.5 t/s | 88.0 t/s | 1,693 / 1,521 t/s |
-| 256k context, 250k filled | 57.3 t/s | 81.1 t/s | 1,491 / 1,342 t/s |
-
-Missed experts that every token of a verification routes only at rank 7 or lower are skipped, as Strata does (on by
-default; `GGML_CUDA_MOE_TAIL_SKIP=0` turns it off). Without it: 62.8 / 90.7 t/s on a short prompt, 51.2 / 71.0 t/s at
-250k filled, prefill within 3%. GSM8K is the same with and without (see [Quality](#quality)).
-
-The full 256k context fits with the MTP draft model, the KV cache in q8_0 / q4_0 and the expert cache, under 19.7 GiB
-of VRAM.
-
-### The RAM cache of experts
-
-The experts take ~49 GiB. llama.cpp maps the model file and leaves them to the kernel's page cache, and Avalon
-registers them with the GPU driver so that the expert cache copies them without a staging buffer. Two things go wrong
-with that when RAM gets short:
-- the page cache is shared: any other program (a browser, a build) can push experts out, and they come back from the
-  disk at the next page fault, in the middle of a token;
-- the GPU driver limits the memory registered by all processes to RAM − RAM/64 − 1.5 GiB. On a 16 or 32 GB machine
-  most experts cannot be registered; the GPU then copies them from plain memory, which the driver locks on the fly
-  under the same limit, and a long prompt ends in a crash.
-
-So Avalon keeps its experts in RAM it owns, instead of the page cache, and the two are never mixed. At start it looks
-at the RAM it can take: the memory available at that moment (not the installed RAM), less a margin, and under the
-driver's limit:
-- **every expert fits**: they are read once with O_DIRECT into Avalon's own memory, at the same addresses, and
-  registered in place. Nothing else can evict them, and the server is at full speed ~20 s after a start from a cold
-  disk. This is the case of the 64 GB machine above when it starts with nearly all its RAM free; it is not the case of
-  every 64 GB machine: with ~51 GiB available at start (a desktop session, other programs), the experts (49.7 GiB) do
-  not fit and the arena below holds ~46 GiB of them ([#36](https://github.com/freriadoc/Avalon/issues/36): up in 34 s,
-  90 t/s on a short prompt);
-- **they do not fit**: an arena of slots, registered once, as large as the RAM allows (~23 GiB at 32 GB, ~9 GiB at
-  16 GB), filled at start with the hottest experts of the shipped ranking and kept by LRU. An expert the CPU or a
-  prompt needs that the arena does not hold is read into a slot from the disk with O_DIRECT; the GPU's expert cache is
-  filled from the arena only. During a prompt, part of the arena is lent to the prefill's reads and restored before
-  the answer starts, as the GPU cache lends VRAM to the compute buffers. The idea of a RAM tier of hot experts under
-  the GPU cache comes from buun's expert store.
-
-`GGML_CUDA_MOE_ARENA_MARGIN_MB=N` is the RAM Avalon leaves free when it sizes itself at start (4096 by default): the
-experts, or the arena, take the available memory less this margin. Raise it (8192, more) when other programs need RAM
-while the server runs, or when the server slows down after a long session: what Avalon registered is not given back,
-and a machine short of free RAM pays for it in reclaim. `GGML_CUDA_MOE_ARENA_MB=N` fixes the arena's size instead.
-
-`GGML_CUDA_MOE_ARENA_MB=0` restores the old behavior (Linux; on Windows it is still the default).
-
-Measured here with less RAM simulated: the server in a memory cgroup of 14 or 28 GB, and the driver's registration
-limit lowered to the one of a 16 or 32 GB machine (MTP, 32k context, short prompt, 5 answers of 512 tokens per server):
-
-| RAM | short prompt | after a 19k prompt | prefill of a new 19k prompt | before (page cache) |
-|---|---|---|---|---|
-| 64 GB | 99.1 t/s | 93.9 t/s | 1,735 t/s | same speed, ready ~3 s later after a start |
-| 32 GB | 85.5 – 88.6 t/s (9 servers) | 40.6 – 49.5 t/s | 1,062 – 1,092 t/s | crash at the 19k prompt |
-| 16 GB | 48.8 – 50.3 t/s (9 servers) | 30.1 – 38.1 t/s | 475 – 501 t/s | 13 – 17 t/s, crash at the 19k prompt |
-
-The numbers this README gave before for 16 and 32 GB (90 and 89 t/s) were measured with the memory cgroup only: the
-driver's limit was still the one of the 64 GB machine, so every expert could be registered, which a real 16 or 32 GB
-machine refuses.
-
-### Same machine, Strata
-
-With MTP, Avalon generates **44% faster than Strata** on a short prompt and 30% faster at 250k filled:
-
-| engine | short prompt, no MTP / MTP | 256k context, 250k filled, no MTP / MTP | max prefill |
-|---|---|---|---|
-| **Avalon** | **66.1 / 98.4 t/s** | **57.3 / 81.1 t/s** | **1,854 t/s** |
-| [Strata](https://github.com/Niko1221/Strata) v0.2.9 (HIP) | 51.1 / 68.4 t/s | 48.3 / 62.6 t/s | 1,453 t/s |
-
-Same day, same protocol, both with the tail skip on; Strata serves ISTA's IQ3_S model, the one our experts come from,
-with its own drafters on.
-
-### NVIDIA (CUDA), one rented RTX 4090
-
-The same code builds and runs with CUDA. Measured on one rented machine, both engines one after the other: an **RTX
-4090 24 GB** in PCIe 4.0 x16, an **AMD EPYC 7443** (24 cores), MTP with 2 draft tokens (Strata: its own MTP and suffix
-drafters), greedy, 512 tokens (Nov 1):
-
-| case | Avalon | Strata v0.2.9 |
-|---|---|---|
-| 32k context, short prompt, MTP | **141.9 t/s** | 141.4 t/s |
-| 32k context, short prompt, no MTP | 98.0 t/s | 101.5 t/s (suffix drafter only) |
-| 32k context, after a 19k prompt, MTP / prefill | **137.7 t/s** / 3,113 t/s | 130.8 t/s / 3,422 t/s |
-| 256k context, 128k filled, MTP / prefill | **132.6 t/s** / 3,130 t/s | 123.6 t/s / 4,312 t/s |
-| 256k context, 250k filled, MTP / prefill | 123.8 t/s / 2,986 t/s | 128.5 t/s / 4,319 t/s |
-
-VRAM peak ~23.5 GiB of 24 for both. The kernels are still tuned for RDNA3; Strata's prefill is faster on this card.
-
-### Reported by users (not verified here)
-
-Numbers posted by people running Avalon on their own machines, with the conditions they gave; their protocols differ
-from the tables above.
-
-| machine | what they measured |
-|---|---|
-| **Radeon AI PRO R9700 32 GB** (RDNA4, gfx1201), an older 6-core Xeon, 64 GB RAM, Linux | 262k context, MTP: Avalon **86.6 t/s** (85 – 93), prefill 4k / 16k / 32k 1,522 / 1,906 / 1,803 t/s; Strata on the same machine 31.0 t/s (UD-IQ4_XS; 33.8 with IQ3), prefill 988 / 1,837 / 1,872 t/s |
-| **RX 7900 XTX 24 GB**, Ryzen 9 5900X, PCIe 4.0 (X570), 64 GB DDR4-3200, Linux | 131k context, `-ub 19072`, `GGML_SCHED_PREFETCH_EXPERTS=6`: prefill 2,024 – 2,043 t/s, generation 112.9 – 122.8 t/s (median 116.5); a later version with `--moe-cache-cpu-overlap 2`: prefill 2,113 – 2,130 t/s |
-| **RX 7900 XTX 24 GB**, Ryzen 7 5800X3D, 64 GB RAM, **Windows 11** ([ppkrol's port](https://github.com/ppkrol/Avalon_windows)) | 32k context, MTP, the file cache warm: 83.6 – 92.2 t/s; the first requests after a start are slower while the 64 GB fill |
-| **Radeon Pro W7800 48 GB** (RDNA3, 70 CUs) | one card 58 t/s without MTP, 87 with; two cards (all experts in VRAM) 46 and 70: compute-bound once the experts no longer come from RAM, not tuned for it |
-
-The R9700 row is the first one on RDNA4: Strata's own R9700 figures come from its maintainers' machine (DDR5, PCIe 5.0,
-125 – 251 GB of RAM), a different desk from this Xeon.
-
-## Quality
-
-Speed does not come from a smaller model. Perplexity, 8 × 4,096 tokens of external texts (*War and Peace*, *Les
-Misérables*, SQLite and CPython sources; lower is better):
-
-| quantization | English | French | code |
-|---|---|---|---|
-| Unsloth UD-Q4_K_XL (104 GB) | 1.316 | 3.581 | 1.325 |
-| Unsloth UD-IQ4_XS | 1.401 | 3.841 | 1.343 |
-| **Avalon IQ3_KS hybrid (the model above)** | **1.443** | **3.857** | **1.331** |
-| ISTA GSQ-RCO IQ3_S (served by Strata above) | 1.469 | 3.932 | 1.338 |
-| AtomicChat AD-4.27bpw | 1.509 | 4.073 | 1.347 |
-| ISTA GSQ-RCO IQ3_XXS | 1.596 | 4.294 | 1.364 |
-
-The hybrid keeps ISTA's experts and requantizes the up/gate tensors of 27 layers from the original BF16 weights with an
-importance matrix: it beats the IQ3_S model Strata runs on all three texts and comes close to Unsloth's UD-IQ4_XS. The
-KV cache in q8_0 / q4_0 adds 0.016 of KL divergence over f16 at 32 – 64k of context (same English text, measured on an
-earlier quantization of the model). The MTP draft head agrees with the model on 80.7% of the positions of a fixed text (teacher-forced); in greedy
-generation its acceptance follows the text: 0.55 – 0.65 on prose, up to ~0.95 on code or copied passages.
-
-GSM8K (the first 200 problems of the test set, greedy, 4,096 tokens at most): **Avalon 196 / 200 (98.0%), Strata 196 /
-200 (98.0%)** on ISTA's IQ3_S.
-
-## What makes it fast
-
-- **GPU expert cache** (from buun-llama-cpp), grown with the VRAM nobody else uses: compute buffers are lent to the
-  cache between phases, the end of the KV cache past the current context too, and the reserve outside the cache is
-  calculated (400 MiB).
-- **Hosted MoE**: the GPU keeps each MoE block, computes the cached experts while the CPU computes the missing ones,
-  and moves one or two missing experts to the GPU when that finishes sooner (all inside the HIP graph).
-- **Expert prefetch** during prefill on 4 slots borrowed from the cache, cached experts read in place.
-- **A RAM cache of experts** of Avalon's own instead of the page cache ([above](#the-ram-cache-of-experts)): all the
-  experts loaded with O_DIRECT when they fit, else an arena of registered slots (buun's idea of a RAM tier), part of it
-  lent to the prefill.
-- **Sparse attention (QSA) for long contexts**: masks built on the GPU, gathered cells for generation, split kept
-  across speculative steps.
-- **MTP speculative decoding** with a small draft head (cut LM head over 65k frequent tokens) that shares the main
-  model's expert cache, its length chosen token by token (up to 4) from the draft's confidence and the step's cost.
-- Fused GPU kernels for generation (a linear-attention layer went from 53 to 39 launches), AVX2 kernels for the experts on the CPU, IQ3_K / IQ3_KS types.
-
-## Install (one command)
+We build with ROCm 7.14, targeting gfx906. Point `ROCM_PATH` at that ROCm. We have not rebuilt this port against ROCm 10.2.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | bash
-```
-
-The installer checks the machine (Linux, AVX2, ROCm 10.x or 7.x, an RDNA3 GPU, or RDNA4: reported working on a Radeon AI PRO
-R9700, not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
-`llama-server` for the detected GPU, downloads the model and its MTP head (~89 GiB, resumable), verifies every file
-against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the command of
-[Run](#run). Settings (environment): `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`, `AMDGPU_TARGETS`, `SKIP_MODEL=1` (build
-only), `FORCE=1`; see the top of `install.sh`. Then:
-
-```bash
-avalon-server          # OpenAI-compatible API on http://127.0.0.1:8080; extra arguments go to llama-server
-```
-
-## Build (Linux, ROCm)
-
-By hand, without the installer. Tested on gfx1100 (RX 7900 XT / XTX) with **ROCm 10.2.0** (recommended) and 7.2.4.
-On the RX 7900 XT (Nov 24, 256k context, MTP): prefill at 32k / 131k 3,225 / 3,330 t/s against 2,888 / 3,112 with
-7.2.4 (the first servers, alternated, the card cool; over an hour of servers in a row the card heats and 131k drops to
-2,740 – 3,290 t/s); the same generation (replay at a fixed text: step 19.61 against 19.60 ms, 8 runs each); no crash
-or hang in 14 servers and 24 replays.
-
-ROCm 10.2 needs no root: AMD's archive unpacked anywhere (gfx110X is RDNA3; RDNA4 takes `gfx120X-all`), the Linux
-kernel's own `amdgpu` driver is enough.
-
-```bash
-mkdir -p ~/rocm-10.2 && curl -fL https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx110X-all-10.2.0.tar.gz \
-  | tar -xz -C ~/rocm-10.2
-export ROCM_PATH=~/rocm-10.2      # or /opt/rocm for a ROCm 7.x installed with amdgpu-install
-
-git clone https://github.com/freriadoc/Avalon && cd Avalon
-cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1100 -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$ROCM_PATH \
-  -DCMAKE_C_COMPILER=$ROCM_PATH/bin/amdclang -DCMAKE_CXX_COMPILER=$ROCM_PATH/bin/amdclang++ \
-  -DCMAKE_HIP_COMPILER=$ROCM_PATH/lib/llvm/bin/clang++ -DCMAKE_HIP_FLAGS="-isystem $ROCM_PATH/include"
+git clone -b gfx906-pr https://github.com/milkorder/Avalon.git
+cd Avalon
+cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=$ROCM_PATH \
+  -DCMAKE_C_COMPILER=$ROCM_PATH/bin/amdclang \
+  -DCMAKE_CXX_COMPILER=$ROCM_PATH/bin/amdclang++ \
+  -DCMAKE_HIP_COMPILER=$ROCM_PATH/lib/llvm/bin/clang++ \
+  -DCMAKE_HIP_FLAGS="-isystem $ROCM_PATH/include"
 cmake --build build -j$(nproc) --target llama-server
 ```
 
-`-isystem` puts this ROCm's HIP headers first: where a distribution also ships HIP's headers in `/usr/include/hip`
-(Ubuntu 26.04), the compiler would otherwise take those and fail (`__ocml_exp10_f32` undeclared). The binary finds
-ROCm's libraries by its own path, nothing to set when running it.
-
-### Build (Linux, CUDA)
-
-Tested with CUDA 12.4 on an RTX 4090 (`89`; set your GPU's architecture). The installer is ROCm only for now.
-
-```bash
-git clone https://github.com/freriadoc/Avalon && cd Avalon
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc) --target llama-server
-```
+A build of `gfx906-pr` will not include the later scratch-cap patch. Set the cap env anyway once you have a build that supports it.
 
 ## Run
 
+A minimal example close to our daily flags:
+
 ```bash
-hf download freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF --local-dir Qwen3.8-Flash-Next-Avalon-GGUF
-cd Qwen3.8-Flash-Next-Avalon-GGUF
-../Avalon/build/bin/llama-server -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
-  -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
-  -md MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf --spec-type ngram-simple,draft-mtp \
-  -ubd 256 -ctkd q8_0 -ctvd q8_0
+# If more than one GPU is visible, point this at the MI50's index:
+# export HIP_VISIBLE_DEVICES=0
+
+export GGML_CUDA_FORCE_MMQ=1
+export GGML_CUDA_MMQ_DENSE_MAX=2048
+export GGML_CUDA_MOE_CACHE_BUDGET_MB=18432
+export GGML_CUDA_MOE_CACHE_RESERVE_MB=1024
+export GGML_CUDA_MOE_HOSTED_SCRATCH_MAX_MB=1024
+export GGML_CUDA_MOE_RING_PREFILL=900
+export LLAMA_MTP_ADAPT=0
+export HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0
+
+./build/bin/llama-server \
+  -m Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  -md MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
+  --host 127.0.0.1 --port 8080 \
+  --moe-cache on -np 1 --cache-ram 0 \
+  -c 262144 -b 8192 -ub 8192 \
+  --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.7 \
+  -ubd 256 -fa on \
+  -ctk q8_0 -ctv q4_0 -ctkd q8_0 -ctvd q8_0
 ```
 
-Nothing else to set: `--fit` (on by default) places the dense weights on the GPU and the experts in RAM, the expert
-cache takes the rest of the VRAM, and the cache is prefilled from `moe-cache-ranking.bin` next to the model.
-`-ub 32768` is a ceiling: each prompt runs in the largest ubatch the expert cache can lend VRAM for (about 20,500
-tokens with 4 GiB less VRAM, 4,800 with 8 GiB less). On the RX 7900 XT it gives 11 – 20% more prefill than `-ub 9536`
-(3,080 / 3,016 t/s at 32k / 131k, ROCm 7.2.4).
-`--parallel 1` matters: other slots would keep their part of the KV cache.
-The MTP draft's length is chosen token by token, up to `--spec-draft-n-max` (4 by default): a draft token is kept while
-its chance of acceptance pays for its verification, the chance from the draft's confidence and the request's acceptance
-so far, the cost from the step's clock and the experts it runs on the CPU. Against 2 fixed drafts, on replays of ten
-kinds of text (Spec-Bench's six, essays in English and French, a code rewrite, a code edit): +5.2% on average, the worst
-−0.2%; +4 – 6% on the server's short answers. `LLAMA_MTP_ADAPT=0` drafts `--spec-draft-n-max` tokens every step, as
-before (2 was the advice).
-On NVIDIA, backend sampling is on by default: the target's argmax runs on the GPU instead of over 248k logits on the
-CPU, 6% faster per step on the RTX 4090 (neutral on the RX 7900 XT, where it stays off; `-bs` / `-no-bs` force it).
+What the environment variables do, in short:
 
-### With Lemonade (untested)
+- `GGML_CUDA_FORCE_MMQ=1` — use the MMQ matmul path (gfx906 leaves it off by default).
+- `GGML_CUDA_MMQ_DENSE_MAX=2048` — allow dense MMQ up to 2048 (the code default is 256).
+- `GGML_CUDA_MOE_CACHE_BUDGET_MB=18432` — VRAM the expert cache may use, in MiB.
+- `GGML_CUDA_MOE_CACHE_RESERVE_MB=1024` — VRAM kept back from that cache, in MiB.
+- `GGML_CUDA_MOE_HOSTED_SCRATCH_MAX_MB=1024` — cap on temporary scratch, so long sessions do not run out of VRAM.
+- `GGML_CUDA_MOE_RING_PREFILL=900` — prefill setting we serve with.
+- `LLAMA_MTP_ADAPT=0` — keep a fixed MTP draft length (3), not the adaptive default.
+- `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0` — we set this when serving. The binary already defaults `HSA_SCRATCH_SINGLE_LIMIT` to 64 MiB and `HSA_NO_SCRATCH_RECLAIM=1` if those are unset. Leave `HSA_OVERRIDE_GFX_VERSION` unset.
 
-[Lemonade](https://github.com/lemonade-sdk/lemonade) can run Avalon's `llama-server` in place of its own ROCm build:
-start `lemond` with `LEMONADE_LLAMACPP_ROCM_BIN=/path/to/Avalon/build/bin/llama-server` (for the systemd service, in
-its environment), list the model where it is with `lemonade config set extra_models_dir=/path/to/models` (the 33 parts
-are one model; `lemonade list` gives its name), and give it Avalon's settings in `recipe_options.json`: `"ctx_size":
-262144`, `"llamacpp_backend": "rocm"` and `"llamacpp_args": "-b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 -md
-/path/to/models/Qwen3.8-Flash-Next-Avalon-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf --spec-type
-ngram-simple,draft-mtp -ubd 256 -ctkd q8_0 -ctvd q8_0"`. Lemonade adds the model, the context, the port,
-`--jinja` and `--parallel 1` itself and no `-ngl`, so `--fit` keeps placing the model. Not tried yet: if you do, please
-open an issue with what worked or not.
+`-ctk q8_0 -ctv q4_0` is the KV cache format we serve with (and later work on this port expects that pair). `--cache-ram 0` turns off the host prompt cache. `-np 1` gives one job the whole 262k window.
 
-### Two GPUs: the pipeline stages
+## Known limits
 
-With two GPUs visible, Avalon runs the model as a **two-stage pipeline by default**: start it as usual, no flag needed.
+- **Scratch cap is not on `gfx906-pr` yet.** The 262k numbers above used a later local build that has it. Building only `gfx906-pr` as it is on GitHub will not give you that fix.
+- **N-gram lookup:** combining `--spec-type ngram-mod,draft-mtp` with `n-max 8` corrupted output (dropped characters, broken tags). `n-max 7` and `n-max 3` did not, in our tests. At both 3 and 7, lookup did **not** improve speed versus MTP alone (decode 57.2 and 55.5 tok/s versus 59.1). We do not use lookup on the daily server.
+- **Two slots (`-np 2`):** with `-c 262144` and unified KV off, each slot gets 131,072 tokens, not 262k. On a short concurrent smoke test, total throughput did not improve (about 50 tok/s together versus about 48 for the same prompts one after the other), and idle free VRAM dropped. A long two-job test has not been run.
+- **Memory clock:** do not raise the MI50 memory clock above 1100 MHz. 1150 MHz caused an uncorrectable HBM error and needed a cold power cycle.
+- **Cold-start hang (older published build):** some cold starts of the published branch hung during load and recovered after a PID kill and retry. We have not re-measured how often that happens on the later daily build.
+- **One card.** Two MI50s were not tested.
+- This port is for Qwen3.8-Flash-Next. Other models are not what we measured.
 
-- **The layers are split** between the GPUs (23 / 25 of the 48 layers by default; `-ts` moves the boundary). Each GPU
-  has its own layers, its own part of the KV cache and recurrent states, its own expert cache and its own thread.
-- **The prompt is pipelined.** The first GPU works on the next chunk of the prompt while the second finishes the
-  current one, and each GPU streams the experts of its own layers through its own PCIe link, so both links are used.
-  With two stages, a whole prompt goes through in one call (the batch is raised to the context size).
-- **Generation** runs both stages in turn; only the hidden state of the tokens crosses from one GPU to the other.
-- **MTP** works as with one GPU: the draft takes the target's rows chunk by chunk on the device.
+## Credits and license
 
-Measured on 2 x RTX A4000 with MTP, against a plain layer split of the same model:
+Avalon is [freriadoc/Avalon](https://github.com/freriadoc/Avalon), a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). This repository is a gfx906 / MI50 32GB port of that work.
 
-| | plain layer split | pipeline stages |
-|---|---|---|
-| prefill, 19k prompt | 1,190 t/s | 1,669 – 1,680 t/s |
-| prefill, 60k prompt | 1,079 t/s | 1,761 t/s |
-| prefill, 120k prompt | 1,027 t/s | 1,598 t/s |
-| generation, one verification step | 35.6 – 35.9 ms | 35.05 ms |
-
-It was also tuned on 2 x RTX 5060 Ti. **It has not run on two AMD GPUs yet**: if you have two, please try it and open
-an issue with the server log (`-lv 4`), your GPUs, how they are connected (x16 / x16, x16 / x8, x8 / x8...) and your
-prompt and generation speed.
-
-Options:
-- `LLAMA_STAGES=0`: no pipeline (to compare with a plain layer split, or with one card).
-- `LLAMA_STAGES_FULL_UBATCH_FROM=N` (off by default): a prompt of N tokens or more runs each stage at the whole ubatch
-  instead of half of it, which copies fewer expert bytes per token where the PCIe link is the limit.
-- `GGML_MOE_CACHE_LAYER_DEVICE=1` with `LLAMA_STAGES=0`, experimental: the second GPU only adds **expert cache**; the
-  dense weights, the KV and the prefill stay on the first GPU.
-
-More than two GPUs is untested.
-
-## Limits
-
-- **One model.** Avalon is tuned for Qwen3.8-Flash-Next; the GGUF files above use types and a layout stock llama.cpp
-  does not have. Other models run as in llama.cpp, without the expert cache work.
-- **GPUs measured.** One AMD GPU (RDNA3, RDNA4 by users) and pairs of NVIDIA GPUs with the pipeline stages (see
-  above). Two AMD GPUs and more than two GPUs: untested.
-- **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
-  [NVIDIA](#nvidia-cuda-one-rented-rtx-4090)); its kernels are not tuned for NVIDIA yet, and the installer is ROCm only.
-  RDNA4 runs ([reported](#reported-by-users-not-verified-here) on an R9700), not measured here; the chunked prompt GDN
-  kernel is RDNA3-only.
-- **Windows:** ported by [ppkrol](https://github.com/ppkrol/Avalon_windows) (HIP SDK 7.2, measured on a 7900 XTX, see
-  [above](#reported-by-users-not-verified-here)) and merged here; a Windows installer is being tested.
-- **Base:** llama.cpp master up to Oct 31, 2026 (merged that day, a few commits left out for speed or overlap).
-
-## Credits
-
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) and the ggml authors: the base.
-- [buun-llama-cpp](https://github.com/spiritbuun/buun-llama-cpp) (spiritbuun): Avalon started as a branch of buun and
-  is built on its GPU expert cache and LFU admission; buun's expert heat profile recorded the shipped
-  `moe-cache-ranking.bin`, and the expert arena in RAM follows buun's RAM tier of hot experts. Thank you.
-- [thecodacus](https://github.com/thecodacus): the expert prefetch.
-- [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) (Iwan Kawrakow): the IQ3_K and IQ3_KS types, the shared
-  MTP head support.
-- [Strata](https://github.com/Niko1221/Strata) (Niko1221): the expert ranking format and the preload idea.
-- [Unsloth](https://huggingface.co/unsloth): the MTP head we requantized.
-- [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [AtomicChat](https://huggingface.co/AtomicChat),
-  [drluoto / Vitronia](https://huggingface.co/drluoto): the quantizations and the FR-Spec token list our GGUF files are
-  built from.
-- [Qwen](https://huggingface.co/Qwen): the model.
-
-## License
-
-MIT, as llama.cpp. The model files are under the Qwen Community License 1.0.
+The code is MIT licensed, as llama.cpp (see `LICENSE`). The model files are under the Qwen Community License 1.0.
